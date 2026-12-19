@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 
-from probe_watch_simulator import EvidenceError, SCHEMES, uuid
+from probe_watch_simulator import EvidenceError, SCHEMES, inventory, uuid
 
 
 TEST_METHOD = "testInitialLaunchShowsDefaultProgress"
@@ -42,15 +42,17 @@ def select_destination(report):
                 or entry["device"]["isAvailable"] is not True or runtime["isAvailable"] is not True):
             raise EvidenceError(f"Inconsistent Watch destination evidence for {identifier}")
         runtime_version = version(runtime["version"])
-        candidates.append((runtime_version in sdk_versions, runtime_version, identifier, {
+        candidates.append({
             "udid": identifier, "name": entry["device"]["name"], "runtime": runtime["identifier"],
+            "device_type": entry["device"]["deviceTypeIdentifier"],
             "runtime_version": runtime["version"], "sdk_runtime_match": runtime_version in sdk_versions,
             "sdk": settings["SDKROOT"],
-        }))
+        })
     if not candidates:
         raise EvidenceError("No verified Watch simulator destination")
-    # Prefer a matching SDK runtime, then the newest runtime, then the lowest UUID.
-    return min(candidates, key=lambda item: (not item[0], tuple(-n for n in item[1]), item[2]))[3]
+    # SDK and runtime minor versions need not match. CI must still build and run the test.
+    return min(candidates, key=lambda item: (
+        tuple(-n for n in version(item["runtime_version"])), not item["sdk_runtime_match"], item["udid"]))
 
 
 def test_cases(nodes):
@@ -70,12 +72,28 @@ class Smoke:
         self.outcome = {"stage": "setup", "status": "running", "commands": {}}
 
     def save(self):
-        (self.output / "outcome.json").write_text(json.dumps(self.outcome, indent=2) + "\n", encoding="utf-8")
+        temporary = self.output / "outcome.json.tmp"
+        temporary.write_text(json.dumps(self.outcome, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(self.output / "outcome.json")
 
-    def run_command(self, name, args, timeout):
+    def diagnostic_error(self, stage, error_type, message, **details):
+        errors = self.outcome.setdefault("diagnostic_errors", [])
+        errors.append({"stage": stage, "type": error_type, "message": message, **details})
+        print(f"Watch smoke diagnostics ({stage}): {error_type}: {message}", file=sys.stderr)
+
+    def save_checkpoint(self, stage, record):
+        try:
+            self.save()
+        except OSError as error:
+            record["evidence_incomplete"] = True
+            self.diagnostic_error(stage, type(error).__name__, str(error), path="outcome.json",
+                                  arguments=record["arguments"])
+
+    def run_command(self, name, args, timeout, *, checkpoint=True):
         record = {"arguments": args, "timeout_seconds": timeout}
         self.outcome["commands"][name] = record
-        self.save()
+        if checkpoint:
+            self.save_checkpoint(name, record)
         stdout = stderr = b""
         try:
             result = subprocess.run(args, capture_output=True, timeout=timeout, check=False)
@@ -83,19 +101,66 @@ class Smoke:
             record["returncode"] = result.returncode
         except subprocess.TimeoutExpired as error:
             stdout, stderr = error.stdout or b"", error.stderr or b""
-            record.update(returncode=124, execution_error=str(error))
+            record.update(returncode=124, execution_error=str(error), execution_error_type=type(error).__name__)
         except OSError as error:
-            record.update(returncode=1, execution_error=str(error))
-        (self.output / f"{name}.stdout.log").write_bytes(stdout)
-        (self.output / f"{name}.stderr.log").write_bytes(stderr)
-        self.save()
+            record.update(returncode=1, execution_error=str(error), execution_error_type=type(error).__name__)
+        for stream, data in (("stdout", stdout), ("stderr", stderr)):
+            path = self.output / f"{name}.{stream}.log"
+            try:
+                path.write_bytes(data)
+            except OSError as error:
+                record["evidence_incomplete"] = True
+                self.diagnostic_error(name, type(error).__name__, str(error), path=path.name, arguments=args)
+        if checkpoint:
+            self.save_checkpoint(name, record)
         return record["returncode"], stdout, stderr
 
     def require(self, stage, args, timeout):
         self.outcome["stage"] = stage
-        code, _, _ = self.run_command(stage, args, timeout)
+        code, stdout, _ = self.run_command(stage, args, timeout)
         if code:
             raise subprocess.CalledProcessError(code, args)
+        self.require_command_evidence(stage)
+        return stdout
+
+    def require_command_evidence(self, name):
+        if self.outcome["commands"][name].get("evidence_incomplete"):
+            raise EvidenceError(f"Could not preserve {name} command evidence")
+
+    def collect_final_inventory(self):
+        name = "inventory_after"
+        args = ["xcrun", "simctl", "list", "--json"]
+        code, raw, _ = self.run_command(name, args, 30, checkpoint=False)
+        record = self.outcome["commands"][name]
+        if code:
+            self.diagnostic_error(name, record.get("execution_error_type", "CalledProcessError"),
+                                  record.get("execution_error", f"simctl exited with status {code}"),
+                                  arguments=args, returncode=code)
+            return False
+        try:
+            payload = json.loads(raw)
+            inventory(payload, payload)
+        except ValueError as error:
+            self.diagnostic_error(name, type(error).__name__, str(error), arguments=args)
+            return False
+        return not record.get("evidence_incomplete", False)
+
+    def live_device_state(self, stage, selected):
+        raw = json.loads(self.require(stage, ["xcrun", "simctl", "list", "--json"], 30))
+        snapshot = inventory(raw, raw)
+        udid = selected["udid"]
+        entry = next((e for e in snapshot["devices"] if e["device"]["udid"] == udid), None)
+        if entry is None:
+            raise EvidenceError(f"Selected Watch {udid} is absent from live Watch inventory")
+        device = entry["device"]
+        runtime = next((r for r in snapshot["runtimes"] if r["identifier"] == selected["runtime"]), {})
+        if udid not in snapshot["available_watch_udids"]:
+            reason = device.get("availabilityError") or runtime.get("availabilityError") or "device or runtime unavailable"
+            raise EvidenceError(f"Selected Watch {udid} on {selected['runtime']}: {reason}")
+        if (entry["runtime_identifier"] != selected["runtime"] or runtime.get("version") != selected["runtime_version"]
+                or device["deviceTypeIdentifier"] != selected["device_type"] or device["name"] != selected["name"]):
+            raise EvidenceError(f"Selected Watch {udid} no longer matches its verified device or runtime")
+        return device["state"]
 
     def execute(self):
         project = "DaylightApp.xcodeproj"
@@ -110,11 +175,20 @@ class Smoke:
         udid = selected["udid"]
         self.save()
 
+        state = self.live_device_state("inventory_pre_boot", selected)
+        if state == "Shutdown":
+            self.require("simulator_boot", ["xcrun", "simctl", "boot", udid], 60)
+        elif state != "Booted":
+            raise EvidenceError(f"Unexpected pre-boot state for {udid}: {state}")
+        self.require("simulator_startup", ["xcrun", "simctl", "bootstatus", udid], 180)
+        state = self.live_device_state("inventory_post_boot", selected)
+        if state != "Booted":
+            raise EvidenceError(f"Expected {udid} to be Booted after readiness, found {state}")
+
         base = ["xcodebuild", "-project", project, "-scheme", SCHEMES[1], "-configuration", "Debug",
                 "-sdk", "watchsimulator", "-destination", f"platform=watchOS Simulator,id={udid}",
                 "-destination-timeout", "60", "-derivedDataPath", str(self.output / "DerivedData")]
         self.require("build_for_testing", base + ["CODE_SIGNING_ALLOWED=NO", "build-for-testing"], 600)
-        self.require("simulator_startup", ["xcrun", "simctl", "bootstatus", udid, "-b"], 180)
         bundle = self.output / "WatchSmoke.xcresult"
         self.outcome["stage"] = "test_execution"
         code, stdout, stderr = self.run_command("test_execution", base + [
@@ -124,7 +198,12 @@ class Smoke:
             f"-only-testing:{TEST_IDENTIFIER}", "CODE_SIGNING_ALLOWED=NO", "test-without-building"], 300)
         result = []
         reader_code = None
-        if bundle.is_dir():
+        try:
+            bundle_exists = bundle.is_dir()
+        except OSError as error:
+            self.diagnostic_error("test_result_verification", type(error).__name__, str(error), path=str(bundle))
+            bundle_exists = False
+        if bundle_exists:
             reader_code, raw, _ = self.run_command("test_results", [
                 "xcrun", "xcresulttool", "get", "test-results", "tests", "--path", str(bundle)], 30)
             if reader_code:
@@ -153,7 +232,7 @@ class Smoke:
         elif self.outcome.get("test_result") == "Failed":
             stage = "xctest_failure"
         elif code:
-            stage = "test_execution" if bundle.is_dir() else "test_runner_launch_or_pretest"
+            stage = "test_execution" if bundle_exists else "test_runner_launch_or_pretest"
         self.outcome["stage"] = stage
         if code:
             raise subprocess.CalledProcessError(code, ["xcodebuild", "test-without-building"])
@@ -163,17 +242,29 @@ class Smoke:
             raise EvidenceError("Xcode reported a startup or runner launch failure")
         if self.outcome.get("test_result") != "Passed":
             raise EvidenceError("The result bundle did not verify that exactly the requested test passed")
+        self.require_command_evidence("test_execution")
+        self.require_command_evidence("test_results")
 
     def run(self):
-        self.output.mkdir(parents=True, exist_ok=False)
+        try:
+            self.output.mkdir(parents=True, exist_ok=False)
+        except OSError as error:
+            print(f"Watch smoke failed at setup: {error}", file=sys.stderr)
+            return 1
         try:
             self.execute()
             self.outcome.update(stage="complete", status="passed", exit_code=0)
         except (EvidenceError, OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
             self.outcome.update(status="failed", error=str(error), exit_code=getattr(error, "returncode", 1))
-        finally:
-            self.run_command("inventory_after", ["xcrun", "simctl", "list", "--json"], 30)
+        self.outcome["final_inventory_complete"] = self.collect_final_inventory()
+        try:
             self.save()
+        except OSError as error:
+            self.diagnostic_error("outcome_persistence", type(error).__name__, str(error), path="outcome.json")
+            if self.outcome["exit_code"] == 0:
+                self.outcome.update(stage="outcome_persistence", status="failed", exit_code=1, error=str(error))
+            print(f"Authoritative outcome at {self.outcome['stage']} (exit {self.outcome['exit_code']}): "
+                  f"{self.outcome['error']}", file=sys.stderr)
         print(f"Watch smoke {self.outcome['status']} at {self.outcome['stage']}")
         return self.outcome["exit_code"]
 

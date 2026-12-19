@@ -1,5 +1,7 @@
 """Test smoke-lane contracts with synthetic runner responses."""
 
+from contextlib import redirect_stderr
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -14,11 +16,13 @@ from run_watch_smoke import EvidenceError, Smoke, TEST_IDENTIFIER, TEST_METHOD, 
 
 A = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
 B = "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"
+WATCH_RUNTIME = "com.apple.CoreSimulator.SimRuntime.watchOS-"
+WATCH_TYPE = "com.apple.CoreSimulator.SimDeviceType.Apple-Watch-SE"
 
 
 def capability():
     runtimes = [
-        {"identifier": f"watchOS-{number}", "version": number, "isAvailable": True}
+        {"identifier": WATCH_RUNTIME + number.replace(".", "-"), "version": number, "isAvailable": True}
         for number in ("27.0", "27.2")
     ]
     return {
@@ -27,7 +31,8 @@ def capability():
         "common_eligible_watch_udids": [A, B], "verified_watch_udids": [B, A],
         "inventory": {"runtimes": runtimes, "available_watch_udids": [A, B], "devices": [
             {"runtime_identifier": runtime["identifier"],
-             "device": {"udid": identifier, "name": "Apple Watch", "isAvailable": True}}
+             "device": {"udid": identifier, "name": "Apple Watch", "deviceTypeIdentifier": WATCH_TYPE,
+                        "isAvailable": True, "state": "Shutdown"}}
             for identifier, runtime in zip((A, B), runtimes)]},
         "configuration": {identifier: {"verified": True, "application_settings": {
             "TARGET_DEVICE_IDENTIFIER": identifier, "TARGET_DEVICE_PLATFORM_NAME": "watchsimulator",
@@ -35,13 +40,27 @@ def capability():
     }
 
 
+def live_inventory(state):
+    inventory = capability()["inventory"]
+    return {"runtimes": inventory["runtimes"], "devices": {
+        entry["runtime_identifier"]: [dict(entry["device"], state=state)] for entry in inventory["devices"]}}
+
+
 class WatchSmokeTests(unittest.TestCase):
-    def test_prefers_matching_sdk_runtime_and_only_verified_devices(self):
+    def test_prefers_newest_runtime_only_among_verified_devices(self):
         report = capability()
-        self.assertEqual(select_destination(report)["udid"], A)
-        report["verified_watch_udids"] = [B]
-        report["configuration"][A]["destination_issue"] = "destination_mismatch"
         self.assertEqual(select_destination(report)["udid"], B)
+        report["verified_watch_udids"] = [A]
+        report["configuration"][B]["destination_issue"] = "destination_mismatch"
+        self.assertEqual(select_destination(report)["udid"], A)
+
+    def test_equal_runtime_prefers_lowest_uuid_in_either_order(self):
+        report = capability()
+        first, second = report["inventory"]["devices"]
+        second["runtime_identifier"] = first["runtime_identifier"]
+        for order in ([B, A], [A, B]):
+            report["verified_watch_udids"] = order
+            self.assertEqual(select_destination(report)["udid"], A)
 
     def test_unestablished_empty_and_contradictory_reports_fail_closed(self):
         for mutation in (
@@ -56,21 +75,52 @@ class WatchSmokeTests(unittest.TestCase):
                 select_destination(report)
 
     def run_smoke(self, *, fail_on=None, result="Passed", test_code=0, test_output=b"", report=None,
-                  reader_code=0, reader_output=None):
+                  reader_code=0, reader_output=None, pre_boot=None, post_boot=None, readiness_timeout=False,
+                  build_code=64, final_inventory=None, failed_log=None, fail_outcome=False):
         calls = []
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "evidence"
 
+            smoke = Smoke(output)
+            write_bytes = Path.write_bytes
+            replace = Path.replace
+
+            def write_log(path, data):
+                if path.name == failed_log:
+                    raise OSError(f"cannot write {path.name}")
+                return write_bytes(path, data)
+
+            def publish_outcome(path, target):
+                if fail_outcome and "final_inventory_complete" in smoke.outcome:
+                    raise OSError("cannot publish outcome.json")
+                return replace(path, target)
+
             def runner(args, *, capture_output, timeout, check):
                 calls.append(args)
+                if args == ["xcrun", "simctl", "list", "--json"]:
+                    snapshots = {"inventory_pre_boot": pre_boot, "inventory_post_boot": post_boot}
+                    name = next(reversed(smoke.outcome["commands"]))
+                    if name == "inventory_after" and final_inventory is not None:
+                        if isinstance(final_inventory, Exception):
+                            raise final_inventory
+                        code, raw = final_inventory
+                        return subprocess.CompletedProcess(args, code, raw, b"final inventory stderr")
+                    snapshot = snapshots.get(name)
+                    if snapshot is None:
+                        snapshot = live_inventory("Booted" if name == "inventory_post_boot" else "Shutdown")
+                    return subprocess.CompletedProcess(args, 0, json.dumps(snapshot).encode(), b"")
+                if "bootstatus" in args and readiness_timeout:
+                    raise subprocess.TimeoutExpired(args, timeout, output=b"still starting")
                 if "probe_watch_simulator.py" in " ".join(args) and fail_on != "configuration_gate":
                     folder = output / "capability"
                     folder.mkdir()
                     (folder / "report.json").write_text(json.dumps(report if report is not None else capability()))
                 stages = {"build-for-testing": "build_for_testing", "bootstatus": "simulator_startup",
+                          "boot": "simulator_boot",
                           "scripts/ci/probe_watch_simulator.py": "configuration_gate"}
                 if any(token in args and phase == fail_on for token, phase in stages.items()):
-                    return subprocess.CompletedProcess(args, 64, b"partial stdout\r\n", b"failure\xff")
+                    code = build_code if fail_on == "build_for_testing" else 64
+                    return subprocess.CompletedProcess(args, code, b"partial stdout\r\n", b"failure\xff")
                 if "test-without-building" in args:
                     if result is not None:
                         (output / "WatchSmoke.xcresult").mkdir()
@@ -84,39 +134,193 @@ class WatchSmokeTests(unittest.TestCase):
                     return subprocess.CompletedProcess(args, reader_code, stdout, stderr)
                 return subprocess.CompletedProcess(args, 0, b"{}", b"")
 
-            with patch("run_watch_smoke.subprocess.run", side_effect=runner):
-                code = Smoke(output).run()
+            with (patch("run_watch_smoke.subprocess.run", side_effect=runner),
+                  patch.object(Path, "write_bytes", write_log),
+                  patch.object(Path, "replace", publish_outcome)):
+                code = smoke.run()
             files = {path.name: path.read_bytes() for path in output.glob("*.log")}
-            return code, json.loads((output / "outcome.json").read_text()), files, calls
+            report_path = output / "capability/report.json"
+            if report_path.exists():
+                files["capability/report.json"] = report_path.read_bytes()
+            files["outcome.json"] = (output / "outcome.json").read_bytes()
+            outcome = smoke.outcome if fail_outcome else json.loads(files["outcome.json"])
+            return code, outcome, files, calls
 
     def test_launches_exactly_one_serial_test_on_verified_device_and_preserves_evidence(self):
         code, outcome, files, calls = self.run_smoke(test_output=b"test stdout\r\n")
         self.assertEqual(code, 0)
         self.assertEqual(outcome["status"], "passed")
+        self.assertTrue(outcome["final_inventory_complete"])
+        self.assertEqual(json.loads(files["outcome.json"]), outcome)
         self.assertEqual(outcome["test_result"], "Passed")
         self.assertEqual(outcome["commands"]["test_execution"]["returncode"], 0)
         self.assertEqual(outcome["commands"]["test_results"]["returncode"], 0)
-        self.assertEqual(outcome["selected_destination"]["udid"], A)
+        self.assertEqual(outcome["selected_destination"]["udid"], B)
         tests = [call for call in calls if "test-without-building" in call]
         self.assertEqual(len(tests), 1)
         self.assertIn(f"-only-testing:{TEST_IDENTIFIER}", tests[0])
-        self.assertIn(f"platform=watchOS Simulator,id={A}", tests[0])
+        self.assertIn(f"platform=watchOS Simulator,id={B}", tests[0])
         self.assertEqual(tests[0][tests[0].index("-parallel-testing-enabled") + 1], "NO")
-        self.assertEqual([call for call in calls if "bootstatus" in call],
-                         [["xcrun", "simctl", "bootstatus", A, "-b"]])
+        self.assertEqual([call for call in calls if "boot" in call], [["xcrun", "simctl", "boot", B]])
+        self.assertEqual([call for call in calls if "bootstatus" in call], [["xcrun", "simctl", "bootstatus", B]])
+        self.assertEqual(list(outcome["commands"]), [
+            "xcode_version", "inventory_before", "project_generation", "configuration_gate",
+            "inventory_pre_boot", "simulator_boot", "simulator_startup", "inventory_post_boot",
+            "build_for_testing", "test_execution", "test_results", "inventory_after"])
         self.assertEqual(files["test_execution.stdout.log"], b"test stdout\r\n")
         self.assertEqual(files["test_execution.stderr.log"], b"test stderr\xff")
         self.assertEqual(calls[-1], ["xcrun", "simctl", "list", "--json"])
 
     def test_failed_prerequisites_prevent_test_execution_and_preserve_exit_code(self):
-        for stage in ("configuration_gate", "build_for_testing", "simulator_startup"):
+        for stage in ("configuration_gate", "build_for_testing", "simulator_boot", "simulator_startup"):
             with self.subTest(stage=stage):
                 code, outcome, files, calls = self.run_smoke(fail_on=stage)
                 self.assertEqual(code, 64)
                 self.assertEqual(outcome["stage"], stage)
                 self.assertEqual(files[f"{stage}.stderr.log"], b"failure\xff")
                 self.assertFalse(any("test-without-building" in call for call in calls))
+                if stage != "build_for_testing":
+                    self.assertFalse(any("build-for-testing" in call for call in calls))
                 self.assertIn("inventory_after.stdout.log", files)
+
+    def test_build_exit_70_survives_either_final_inventory_log_write_failure(self):
+        for stream, preserved in (("stdout", "stderr"), ("stderr", "stdout")):
+            with self.subTest(stream=stream):
+                filename = f"inventory_after.{stream}.log"
+                code, outcome, files, calls = self.run_smoke(
+                    fail_on="build_for_testing", build_code=70, failed_log=filename)
+                self.assertEqual((code, outcome["exit_code"], outcome["status"], outcome["stage"]),
+                                 (70, 70, "failed", "build_for_testing"))
+                self.assertIn("returned non-zero exit status 70", outcome["error"])
+                self.assertFalse(outcome["final_inventory_complete"])
+                self.assertEqual(json.loads(files["outcome.json"]), outcome)
+                self.assertEqual(outcome["diagnostic_errors"], [{
+                    "stage": "inventory_after", "type": "OSError", "message": f"cannot write {filename}",
+                    "path": filename, "arguments": calls[-1]}])
+                self.assertEqual(calls[-1], ["xcrun", "simctl", "list", "--json"])
+                self.assertNotIn(filename, files)
+                self.assertIn(f"inventory_after.{preserved}.log", files)
+                self.assertEqual(files["build_for_testing.stderr.log"], b"failure\xff")
+                self.assertEqual(files["build_for_testing.stdout.log"], b"partial stdout\r\n")
+                self.assertEqual(json.loads(files["capability/report.json"]), capability())
+
+    def test_final_inventory_process_failures_are_recorded_without_masking_build_failure(self):
+        args = ["xcrun", "simctl", "list", "--json"]
+        for response, expected_code, error_type in (
+            (FileNotFoundError("simctl unavailable"), 1, "FileNotFoundError"),
+            (subprocess.TimeoutExpired(args, 30, output=b"partial", stderr=b"timed out"), 124, "TimeoutExpired"),
+            ((72, b"partial"), 72, "CalledProcessError"),
+            ((0, b"{}"), 0, "EvidenceError"),
+        ):
+            with self.subTest(error_type=error_type):
+                code, outcome, files, _ = self.run_smoke(
+                    fail_on="build_for_testing", build_code=70, final_inventory=response)
+                self.assertEqual((code, outcome["stage"]), (70, "build_for_testing"))
+                self.assertFalse(outcome["final_inventory_complete"])
+                self.assertEqual(outcome["commands"]["inventory_after"]["returncode"], expected_code)
+                self.assertEqual(outcome["diagnostic_errors"][0]["type"], error_type)
+                if expected_code == 124:
+                    self.assertEqual(files["inventory_after.stdout.log"], b"partial")
+                    self.assertEqual(files["inventory_after.stderr.log"], b"timed out")
+
+    def test_verified_xctest_pass_with_incomplete_optional_inventory(self):
+        code, outcome, files, _ = self.run_smoke(failed_log="inventory_after.stdout.log")
+        self.assertEqual((code, outcome["stage"], outcome["status"], outcome["test_result"]),
+                         (0, "complete", "passed", "Passed"))
+        self.assertFalse(outcome["final_inventory_complete"])
+        self.assertEqual(json.loads(files["outcome.json"]), outcome)
+
+    def test_test_and_result_reader_failures_survive_final_diagnostic_failure(self):
+        for test_code, reader_code, expected_stage in (
+            (65, 73, "test_execution"), (0, 73, "test_result_verification"),
+        ):
+            with self.subTest(test_code=test_code):
+                code, outcome, _, _ = self.run_smoke(
+                    test_code=test_code, reader_code=reader_code, final_inventory=(72, b"partial"))
+                self.assertEqual((code, outcome["stage"], outcome["status"]),
+                                 (test_code or reader_code, expected_stage, "failed"))
+                self.assertFalse(outcome["final_inventory_complete"])
+                self.assertIn(f"exit status {test_code or reader_code}", outcome["error"])
+
+    def test_final_outcome_write_failure_reports_primary_status_on_stderr(self):
+        for fail_on, expected_code, expected_stage in (
+            ("build_for_testing", 70, "build_for_testing"), (None, 1, "outcome_persistence"),
+        ):
+            with self.subTest(fail_on=fail_on), redirect_stderr(io.StringIO()) as stderr:
+                code, outcome, files, _ = self.run_smoke(fail_on=fail_on, build_code=70, fail_outcome=True)
+                self.assertEqual((code, outcome["stage"], outcome["status"]),
+                                 (expected_code, expected_stage, "failed"))
+                self.assertIn("cannot publish outcome.json", stderr.getvalue())
+                self.assertIn(f"at {expected_stage} (exit {expected_code})", stderr.getvalue())
+                self.assertEqual(json.loads(files["outcome.json"])["status"], "running")
+                self.assertIn("inventory_after.stdout.log", files)
+                if not fail_on:
+                    self.assertEqual(outcome["test_result"], "Passed")
+
+    def test_log_failures_cannot_mask_build_or_test_command_exit_codes(self):
+        for filename, fail_on, test_code, reader_code, expected_code in (
+            ("build_for_testing.stderr.log", "build_for_testing", 0, 0, 70),
+            ("test_execution.stdout.log", None, 65, 0, 65),
+            ("test_results.stderr.log", None, 65, 73, 65),
+            ("test_results.stderr.log", None, 0, 73, 73),
+        ):
+            with self.subTest(filename=filename, expected_code=expected_code):
+                code, outcome, _, _ = self.run_smoke(
+                    fail_on=fail_on, build_code=70, test_code=test_code, reader_code=reader_code, failed_log=filename)
+                self.assertEqual((code, outcome["status"]), (expected_code, "failed"))
+                self.assertTrue(outcome["final_inventory_complete"])
+                self.assertEqual(outcome["diagnostic_errors"][0]["path"], filename)
+
+    def test_booted_device_only_waits_for_readiness(self):
+        code, _, _, calls = self.run_smoke(pre_boot=live_inventory("Booted"))
+        self.assertEqual(code, 0)
+        self.assertFalse(any("boot" in call for call in calls))
+        self.assertEqual([call for call in calls if "bootstatus" in call], [["xcrun", "simctl", "bootstatus", B]])
+
+    def test_readiness_timeout_preserves_partial_evidence_and_prevents_build(self):
+        code, outcome, files, calls = self.run_smoke(readiness_timeout=True)
+        self.assertEqual((code, outcome["stage"]), (124, "simulator_startup"))
+        self.assertEqual(files["simulator_startup.stdout.log"], b"still starting")
+        self.assertIn("execution_error", outcome["commands"]["simulator_startup"])
+        self.assertFalse(any("build-for-testing" in call for call in calls))
+        self.assertIn("inventory_after.stdout.log", files)
+
+    def test_live_availability_and_identity_failures_prevent_build_without_reselection(self):
+        runtime_id = WATCH_RUNTIME + "27-2"
+        for phase in ("pre_boot", "post_boot"):
+            for issue in ("missing runtime", "unavailable runtime", "missing device", "unavailable device",
+                          "changed name", "changed type", "changed runtime", "unexpected state"):
+                with self.subTest(phase=phase, issue=issue):
+                    snapshot = live_inventory("Shutdown" if phase == "pre_boot" else "Booted")
+                    device = snapshot["devices"][runtime_id][0]
+                    if issue == "missing runtime":
+                        snapshot["runtimes"].pop()
+                    elif issue == "unavailable runtime":
+                        snapshot["runtimes"][-1]["isAvailable"] = False
+                    elif issue == "missing device":
+                        snapshot["devices"][runtime_id].clear()
+                    elif issue == "unavailable device":
+                        device.update(isAvailable=False, availabilityError="runtime profile not found")
+                    elif issue == "changed name":
+                        device["name"] = "Different Watch"
+                    elif issue == "changed type":
+                        device["deviceTypeIdentifier"] = WATCH_TYPE + "-Other"
+                    elif issue == "changed runtime":
+                        snapshot["devices"][WATCH_RUNTIME + "27-0"].append(snapshot["devices"][runtime_id].pop())
+                    else:
+                        device["state"] = "Shutting Down"
+                    code, outcome, files, calls = self.run_smoke(**{phase: snapshot})
+                    stage = "inventory_" + phase
+                    self.assertEqual((code, outcome["stage"]), (1, stage))
+                    self.assertEqual(outcome["selected_destination"]["udid"], B)
+                    self.assertEqual(json.loads(files[stage + ".stdout.log"]), snapshot)
+                    if issue == "unavailable device":
+                        self.assertIn("runtime profile not found", outcome["error"])
+                    self.assertFalse(any("build-for-testing" in call or "test-without-building" in call
+                                         for call in calls))
+                    if phase == "pre_boot":
+                        self.assertFalse(any("boot" in call or "bootstatus" in call for call in calls))
+                    self.assertIn("inventory_after.stdout.log", files)
 
     def test_empty_verified_list_stops_before_build_or_boot(self):
         report = capability()
