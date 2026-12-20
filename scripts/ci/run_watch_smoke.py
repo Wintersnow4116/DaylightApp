@@ -79,7 +79,19 @@ class Smoke:
     def diagnostic_error(self, stage, error_type, message, **details):
         errors = self.outcome.setdefault("diagnostic_errors", [])
         errors.append({"stage": stage, "type": error_type, "message": message, **details})
-        print(f"Watch smoke diagnostics ({stage}): {error_type}: {message}", file=sys.stderr)
+        self.report(stage, f"Watch smoke diagnostics ({stage}): {error_type}: {message}")
+
+    def report(self, stage, message, *, stream="stderr"):
+        try:
+            output = getattr(sys, stream)
+            if output is None:
+                raise OSError(f"{stream} is unavailable")
+            print(message, file=output, flush=True)
+        except OSError as error:
+            self.outcome.setdefault("diagnostic_errors", []).append({
+                "stage": f"{stream}_reporting", "related_stage": stage,
+                "type": type(error).__name__, "message": str(error),
+            })
 
     def save_checkpoint(self, stage, record):
         try:
@@ -140,7 +152,7 @@ class Smoke:
         try:
             payload = json.loads(raw)
             inventory(payload, payload)
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             self.diagnostic_error(name, type(error).__name__, str(error), arguments=args)
             return False
         return not record.get("evidence_incomplete", False)
@@ -249,7 +261,7 @@ class Smoke:
         try:
             self.output.mkdir(parents=True, exist_ok=False)
         except OSError as error:
-            print(f"Watch smoke failed at setup: {error}", file=sys.stderr)
+            self.report("setup", f"Watch smoke failed at setup: {error}")
             return 1
         try:
             self.execute()
@@ -263,9 +275,11 @@ class Smoke:
             self.diagnostic_error("outcome_persistence", type(error).__name__, str(error), path="outcome.json")
             if self.outcome["exit_code"] == 0:
                 self.outcome.update(stage="outcome_persistence", status="failed", exit_code=1, error=str(error))
-            print(f"Authoritative outcome at {self.outcome['stage']} (exit {self.outcome['exit_code']}): "
-                  f"{self.outcome['error']}", file=sys.stderr)
-        print(f"Watch smoke {self.outcome['status']} at {self.outcome['stage']}")
+            self.report("outcome_persistence",
+                        f"Authoritative outcome at {self.outcome['stage']} (exit {self.outcome['exit_code']}): "
+                        f"{self.outcome['error']}")
+        self.report(self.outcome["stage"], f"Watch smoke {self.outcome['status']} at {self.outcome['stage']}",
+                    stream="stdout")
         return self.outcome["exit_code"]
 
 

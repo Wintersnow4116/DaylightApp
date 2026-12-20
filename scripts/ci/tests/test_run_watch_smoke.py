@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from run_watch_smoke import EvidenceError, Smoke, TEST_IDENTIFIER, TEST_METHOD, select_destination
@@ -211,6 +211,7 @@ class WatchSmokeTests(unittest.TestCase):
             (subprocess.TimeoutExpired(args, 30, output=b"partial", stderr=b"timed out"), 124, "TimeoutExpired"),
             ((72, b"partial"), 72, "CalledProcessError"),
             ((0, b"{}"), 0, "EvidenceError"),
+            ((0, b"[" * (sys.getrecursionlimit() + 1)), 0, "RecursionError"),
         ):
             with self.subTest(error_type=error_type):
                 code, outcome, files, _ = self.run_smoke(
@@ -256,6 +257,71 @@ class WatchSmokeTests(unittest.TestCase):
                 self.assertIn("inventory_after.stdout.log", files)
                 if not fail_on:
                     self.assertEqual(outcome["test_result"], "Passed")
+
+    def test_build_exit_70_survives_inventory_log_and_stderr_write_failures(self):
+        broken_stderr = Mock()
+        broken_stderr.write.side_effect = OSError("diagnostic stderr unavailable")
+        with redirect_stderr(broken_stderr):
+            code, outcome, files, _ = self.run_smoke(
+                fail_on="build_for_testing", build_code=70, failed_log="inventory_after.stdout.log")
+
+        self.assertEqual((code, outcome["exit_code"], outcome["status"], outcome["stage"]),
+                         (70, 70, "failed", "build_for_testing"))
+        self.assertIn("exit status 70", outcome["error"])
+        self.assertFalse(outcome["final_inventory_complete"])
+        inventory_error, reporting_error = outcome["diagnostic_errors"]
+        self.assertEqual((inventory_error["stage"], inventory_error["path"]),
+                         ("inventory_after", "inventory_after.stdout.log"))
+        self.assertEqual(reporting_error, {
+            "stage": "stderr_reporting", "related_stage": "inventory_after",
+            "type": "OSError", "message": "diagnostic stderr unavailable",
+        })
+        self.assertEqual(json.loads(files["outcome.json"]), outcome)
+        self.assertIn("inventory_after.stderr.log", files)
+        self.assertEqual(files["build_for_testing.stderr.log"], b"failure\xff")
+        self.assertEqual(broken_stderr.write.call_count, 1)
+
+    def test_outcome_persistence_and_stderr_failures_preserve_the_exit_policy(self):
+        for build_failure, expected_code, expected_stage in (
+            (True, 70, "build_for_testing"), (False, 1, "outcome_persistence"),
+        ):
+            with self.subTest(build_failure=build_failure):
+                broken_stderr = Mock()
+                broken_stderr.write.side_effect = OSError("diagnostic stderr unavailable")
+                with redirect_stderr(broken_stderr):
+                    code, outcome, files, _ = self.run_smoke(
+                        fail_on="build_for_testing" if build_failure else None, build_code=70, fail_outcome=True)
+                self.assertEqual((code, outcome["exit_code"], outcome["status"], outcome["stage"]),
+                                 (expected_code, expected_code, "failed", expected_stage))
+                self.assertEqual(json.loads(files["outcome.json"])["status"], "running")
+                self.assertEqual([error["stage"] for error in outcome["diagnostic_errors"]],
+                                 ["outcome_persistence", "stderr_reporting", "stderr_reporting"])
+                self.assertTrue(all(error["related_stage"] == "outcome_persistence"
+                                    for error in outcome["diagnostic_errors"][1:]))
+                self.assertIn(f"(exit {expected_code})", broken_stderr.write.call_args.args[0])
+                self.assertEqual(broken_stderr.write.call_count, 2)
+                if build_failure:
+                    self.assertIn("exit status 70", outcome["error"])
+                else:
+                    self.assertEqual(outcome["test_result"], "Passed")
+                    self.assertIn("cannot publish outcome.json", outcome["error"])
+
+    def test_inventory_write_error_is_reported_on_working_stderr(self):
+        with redirect_stderr(io.StringIO()) as stderr:
+            code, outcome, _, _ = self.run_smoke(
+                fail_on="build_for_testing", build_code=70, failed_log="inventory_after.stdout.log")
+        self.assertEqual(code, 70)
+        self.assertIn("Watch smoke diagnostics (inventory_after): OSError:", stderr.getvalue())
+        self.assertIn("cannot write inventory_after.stdout.log", stderr.getvalue())
+        self.assertEqual([error["stage"] for error in outcome["diagnostic_errors"]], ["inventory_after"])
+
+    def test_final_stdout_failure_cannot_replace_primary_exit_code(self):
+        broken_stdout = Mock()
+        broken_stdout.write.side_effect = OSError("status stdout unavailable")
+        with patch("sys.stdout", broken_stdout):
+            code, outcome, _, _ = self.run_smoke(fail_on="build_for_testing", build_code=70)
+        self.assertEqual((code, outcome["exit_code"], outcome["stage"]), (70, 70, "build_for_testing"))
+        broken_stdout.write.assert_called_once_with("Watch smoke failed at build_for_testing")
 
     def test_log_failures_cannot_mask_build_or_test_command_exit_codes(self):
         for filename, fail_on, test_code, reader_code, expected_code in (
