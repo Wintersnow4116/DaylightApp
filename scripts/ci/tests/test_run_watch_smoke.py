@@ -3,14 +3,19 @@
 from contextlib import redirect_stderr
 import io
 import json
+import os
 from pathlib import Path
+from queue import Queue
+import runpy
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import unittest
 from unittest.mock import Mock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+RUNNER_PATH = Path(__file__).resolve().parents[1] / "run_watch_smoke.py"
+sys.path.insert(0, str(RUNNER_PATH.parent))
 from run_watch_smoke import EvidenceError, Smoke, TEST_IDENTIFIER, TEST_METHOD, select_destination
 
 
@@ -44,6 +49,66 @@ def live_inventory(state):
     inventory = capability()["inventory"]
     return {"runtimes": inventory["runtimes"], "devices": {
         entry["runtime_identifier"]: [dict(entry["device"], state=state)] for entry in inventory["devices"]}}
+
+
+def run_cli_fixture():
+    runner_path, output_path, failure = sys.argv[1:]
+    output = Path(output_path)
+    write_bytes = Path.write_bytes
+    replace = Path.replace
+    dup2 = os.dup2
+    stderr_fd = sys.stderr.fileno()
+    booted = False
+
+    def run_command(args, *, capture_output, timeout, check):
+        nonlocal booted
+        stdout, stderr, code = b"", b"", 0
+        if args[:3] == ["xcrun", "simctl", "list"]:
+            stdout = json.dumps(live_inventory("Booted" if booted else "Shutdown")).encode()
+        elif args[:3] == ["xcrun", "simctl", "boot"]:
+            booted = True
+        elif "scripts/ci/probe_watch_simulator.py" in args:
+            report = output / "capability" / "report.json"
+            report.parent.mkdir()
+            report.write_text(json.dumps(capability()), encoding="utf-8")
+        elif "build-for-testing" in args:
+            code, stderr = 70, b"build failed"
+        elif "-version" not in args and args[0] != "xcodegen" and "bootstatus" not in args:
+            raise AssertionError(f"Unexpected command: {args}")
+        return subprocess.CompletedProcess(args, code, stdout, stderr)
+
+    def write_log(path, data):
+        if failure != "outcome" and path.name == "inventory_after.stdout.log":
+            print("final inventory log failed", flush=True)
+            raise OSError("cannot write inventory_after.stdout.log")
+        return write_bytes(path, data)
+
+    def publish_outcome(path, target):
+        if failure == "outcome" and (output / "inventory_after.stdout.log").exists():
+            print("final outcome publication failed", flush=True)
+            raise OSError("cannot publish outcome.json")
+        return replace(path, target)
+
+    def redirect_descriptor(source, target):
+        assert target == stderr_fd
+        print("stderr redirection attempted", flush=True)
+        if failure == "redirection":
+            raise OSError("cannot redirect stderr")
+        return dup2(source, target)
+
+    print("ready", flush=True)
+    if sys.stdin.readline() != "run\n":
+        raise AssertionError("Parent did not release the child")
+    sys.argv = [runner_path, "--output", output_path]
+    try:
+        with (patch("subprocess.run", side_effect=run_command),
+              patch.object(Path, "write_bytes", write_log),
+              patch.object(Path, "replace", publish_outcome),
+              patch.object(os, "dup2", redirect_descriptor)):
+            runpy.run_path(runner_path, run_name="__main__")
+    except SystemExit as result:
+        print(f"CLI returned {result.code}", flush=True)
+        raise
 
 
 class WatchSmokeTests(unittest.TestCase):
@@ -322,6 +387,47 @@ class WatchSmokeTests(unittest.TestCase):
             code, outcome, _, _ = self.run_smoke(fail_on="build_for_testing", build_code=70)
         self.assertEqual((code, outcome["exit_code"], outcome["stage"]), (70, 70, "build_for_testing"))
         broken_stdout.write.assert_called_once_with("Watch smoke failed at build_for_testing")
+
+    def test_cli_preserves_exit_70_with_broken_stderr_pipe(self):
+        for failure in ("inventory", "outcome", "redirection"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "evidence"
+                args = [
+                    sys.executable, "-B", "-c", "from test_run_watch_smoke import run_cli_fixture; run_cli_fixture()",
+                    str(RUNNER_PATH), str(output), failure,
+                ]
+                with subprocess.Popen(args, cwd=Path(__file__).parent, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                    ready = Queue()
+                    reader = Thread(target=lambda: ready.put(process.stdout.readline()), daemon=True)
+                    reader.start()
+                    try:
+                        self.assertEqual(ready.get(timeout=15).strip(), b"ready")
+                        process.stderr.close()
+                        process.stderr = None
+                        stdout, _ = process.communicate(input=b"run\n", timeout=15)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait(timeout=5)
+                        reader.join(timeout=5)
+
+                self.assertIn(b"CLI returned 70", stdout)
+                self.assertEqual(process.returncode, 70, stdout)
+                self.assertIn(b"stderr redirection attempted", stdout)
+                self.assertEqual((output / "build_for_testing.stderr.log").read_bytes(), b"build failed")
+                outcome = json.loads((output / "outcome.json").read_bytes())
+                if failure == "outcome":
+                    self.assertIn(b"final outcome publication failed", stdout)
+                    self.assertEqual(outcome["status"], "running")
+                else:
+                    self.assertIn(b"final inventory log failed", stdout)
+                    self.assertEqual((outcome["stage"], outcome["exit_code"]), ("build_for_testing", 70))
+                    self.assertFalse(outcome["final_inventory_complete"])
+                    expected_errors = ["inventory_after", "stderr_reporting"]
+                    if failure == "redirection":
+                        expected_errors.append("stderr_redirection")
+                    self.assertEqual([error["stage"] for error in outcome["diagnostic_errors"]], expected_errors)
 
     def test_log_failures_cannot_mask_build_or_test_command_exit_codes(self):
         for filename, fail_on, test_code, reader_code, expected_code in (

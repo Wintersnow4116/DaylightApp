@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -67,8 +68,9 @@ def test_cases(nodes):
 
 
 class Smoke:
-    def __init__(self, output):
+    def __init__(self, output, *, cli=False):
         self.output = output
+        self.cli = cli
         self.outcome = {"stage": "setup", "status": "running", "commands": {}}
 
     def save(self):
@@ -82,16 +84,31 @@ class Smoke:
         self.report(stage, f"Watch smoke diagnostics ({stage}): {error_type}: {message}")
 
     def report(self, stage, message, *, stream="stderr"):
+        output = getattr(sys, stream)
         try:
-            output = getattr(sys, stream)
             if output is None:
                 raise OSError(f"{stream} is unavailable")
             print(message, file=output, flush=True)
         except OSError as error:
-            self.outcome.setdefault("diagnostic_errors", []).append({
+            errors = self.outcome.setdefault("diagnostic_errors", [])
+            errors.append({
                 "stage": f"{stream}_reporting", "related_stage": stage,
                 "type": type(error).__name__, "message": str(error),
             })
+            if self.cli and output is not None and output is getattr(sys, f"__{stream}__", None):
+                try:
+                    # Drain any pending bytes harmlessly when Python flushes the stream at shutdown.
+                    with open(os.devnull, "wb", buffering=0) as sink:
+                        os.dup2(sink.fileno(), output.fileno())
+                except (OSError, ValueError) as redirect_error:
+                    errors.append({
+                        "stage": f"{stream}_redirection", "related_stage": stage,
+                        "type": type(redirect_error).__name__, "message": str(redirect_error),
+                    })
+                    # This CLI owns its standard streams. Removing the broken stream
+                    # from sys prevents Python from flushing it during finalization.
+                    setattr(sys, stream, None)
+                    setattr(sys, f"__{stream}__", None)
 
     def save_checkpoint(self, stage, record):
         try:
@@ -283,7 +300,11 @@ class Smoke:
         return self.outcome["exit_code"]
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    raise SystemExit(Smoke(parser.parse_args().output).run())
+    return Smoke(parser.parse_args(argv).output, cli=True).run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
