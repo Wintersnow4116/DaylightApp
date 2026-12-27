@@ -276,7 +276,7 @@ class WatchSmokeTests(unittest.TestCase):
             (subprocess.TimeoutExpired(args, 30, output=b"partial", stderr=b"timed out"), 124, "TimeoutExpired"),
             ((72, b"partial"), 72, "CalledProcessError"),
             ((0, b"{}"), 0, "EvidenceError"),
-            ((0, b"[" * (sys.getrecursionlimit() + 1)), 0, "RecursionError"),
+            ((0, b'{"runtimes":'), 0, "JSONDecodeError"),
         ):
             with self.subTest(error_type=error_type):
                 code, outcome, files, _ = self.run_smoke(
@@ -288,6 +288,33 @@ class WatchSmokeTests(unittest.TestCase):
                 if expected_code == 124:
                     self.assertEqual(files["inventory_after.stdout.log"], b"partial")
                     self.assertEqual(files["inventory_after.stderr.log"], b"timed out")
+
+    def test_final_inventory_decoder_recursion_error_preserves_build_failure(self):
+        depth = sys.getrecursionlimit() + 1
+        raw = b"[" * depth + b"0" + b"]" * depth
+        decode = json.loads
+
+        def reject_deep_inventory(data):
+            if data == raw:
+                raise RecursionError("final inventory exceeds decoder depth")
+            return decode(data)
+
+        # JSON decoders differ in when they enforce nesting limits. Exercise
+        # the recursion error handler independently of the installed decoder.
+        with patch("run_watch_smoke.json.loads", side_effect=reject_deep_inventory):
+            code, outcome, files, _ = self.run_smoke(
+                fail_on="build_for_testing", build_code=70, final_inventory=(0, raw))
+
+        self.assertEqual((code, outcome["exit_code"], outcome["stage"], outcome["status"]),
+                         (70, 70, "build_for_testing", "failed"))
+        self.assertIn("exit status 70", outcome["error"])
+        self.assertFalse(outcome["final_inventory_complete"])
+        self.assertEqual(outcome["diagnostic_errors"], [{
+            "stage": "inventory_after", "type": "RecursionError",
+            "message": "final inventory exceeds decoder depth",
+            "arguments": ["xcrun", "simctl", "list", "--json"],
+        }])
+        self.assertEqual(files["inventory_after.stdout.log"], raw)
 
     def test_verified_xctest_pass_with_incomplete_optional_inventory(self):
         code, outcome, files, _ = self.run_smoke(failed_log="inventory_after.stdout.log")
